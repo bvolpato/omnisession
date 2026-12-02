@@ -14,6 +14,40 @@ const CODEX_ID: &str = "44444444-4444-4444-8444-444444444444";
 const CODEX_SUBAGENT_ID: &str = "55555555-5555-4555-8555-555555555555";
 
 #[test]
+fn claude_api_request_copies_do_not_add_turns_or_replace_the_reply() {
+    let temporary = TempDir::new().unwrap();
+    let transcript = concat!(
+        r#"{"type":"user","uuid":"00000000-0000-0000-0000-000000000001","parentUuid":null,"message":{"content":"request"}}"#,
+        "\n",
+        r#"{"type":"api-request-blob","hash":"first","message":{"role":"user","content":"cached request"}}"#,
+        "\n",
+        r#"{"type":"assistant","uuid":"00000000-0000-0000-0000-000000000002","parentUuid":"00000000-0000-0000-0000-000000000001","message":{"content":"reply"}}"#,
+        "\n",
+        r#"{"type":"api-request-blob","hash":"last","message":{"role":"assistant","content":"cached reply"}}"#,
+        "\n",
+    );
+    fs::write(
+        temporary.path().join(format!("{CLAUDE_ID}.jsonl")),
+        transcript,
+    )
+    .unwrap();
+    let adapter = ClaudeAdapter::with_root(temporary.path());
+    let session = SessionRef::new(Provider::Claude, CLAUDE_ID);
+    for snapshot in [
+        adapter.read_session(&session),
+        adapter.preview_session(&session),
+    ] {
+        let snapshot = snapshot.unwrap();
+        let texts: Vec<_> = snapshot
+            .events
+            .iter()
+            .filter_map(|event| event.payload["text"].as_str())
+            .collect();
+        assert_eq!(texts, ["request", "reply"]);
+    }
+}
+
+#[test]
 fn claude_progress_records_do_not_hide_the_final_reply() {
     use std::io::{BufWriter, Write};
 

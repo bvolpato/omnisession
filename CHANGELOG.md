@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Read Claude Code sessions larger than 512 MiB when cached API requests and unused tool or progress text account for the excess. Cached requests no longer appear as extra turns in search and transfers.
 - Import into Hermes 0.23.3 and newer. Those releases removed the method that OmniSession used, so each import failed.
 
 ## 0.10.7 - 2026-11-26
