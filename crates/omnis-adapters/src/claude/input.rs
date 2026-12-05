@@ -7,17 +7,17 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use omnis_ir::{EventKind, ReplayPolicy};
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{ClaudeTranscript, EventBuilder, copies};
+use super::{ClaudeTranscript, EventBuilder, REQUEST_BLOB, copies};
 use crate::support::{
     MAX_COLLECTED_TRANSCRIPT_FILE_SIZE, MAX_PREVIEW_TAIL_SIZE, MAX_PROVIDER_RECORDS,
-    MAX_STREAMED_TRANSCRIPT_LINE_SIZE,
+    MAX_STREAMED_TRANSCRIPT_FILE_SIZE, MAX_STREAMED_TRANSCRIPT_LINE_SIZE, TranscriptReadLimit,
 };
 
 const PREVIEW_RECORDS: usize = 1_024;
@@ -69,10 +69,12 @@ impl InputCoverage {
         reader: impl Read,
         length: u64,
         ends_at_eof: bool,
+        collection_limit: u64,
         mut visit: impl FnMut(Scanned) -> Result<bool>,
     ) -> Result<u64> {
         let mut reader = BufReader::with_capacity(64 * 1024, reader.take(length));
         let mut remaining = length;
+        let mut budget = collection_limit;
         let mut line = Vec::new();
         loop {
             line.clear();
@@ -93,7 +95,7 @@ impl InputCoverage {
                     terminated,
                 };
                 bridge = serde_json::from_reader::<_, OversizedRecord>(BufReader::new(
-                    line.as_slice().chain(&mut rest),
+                    line.as_slice().chain(&mut rest).take(budget),
                 ))
                 .ok()
                 .and_then(OversizedRecord::into_link);
@@ -108,21 +110,34 @@ impl InputCoverage {
             }
             let scanned = if oversized {
                 self.oversized += 1;
-                let Some(row) = bridge else { continue };
-                Scanned::Link(row)
+                bridge.map(Scanned::Link)
             } else {
-                match serde_json::from_slice(&line) {
-                    Ok(record) => Scanned::Record(record),
+                match serde_json::from_slice::<Value>(&line) {
+                    // These cached request bodies can contain another copy of a turn.
+                    Ok(record) if record["type"] == REQUEST_BLOB => Some(Scanned::RequestBlob),
+                    Ok(record) => Some(Scanned::Record(record)),
                     Err(error) => {
                         if !line.iter().all(u8::is_ascii_whitespace) {
                             self.malformed += 1;
                             self.incomplete_tail |= error.is_eof() && !terminated;
                         }
-                        continue;
+                        None
                     }
                 }
             };
-            if !visit(scanned)? {
+            if length > collection_limit {
+                let charged = match &scanned {
+                    Some(Scanned::RequestBlob) => 0,
+                    Some(Scanned::Record(row)) => bytes - discarded_bytes(row),
+                    _ => bytes,
+                };
+                budget = budget.checked_sub(charged)
+                    .ok_or(TranscriptReadLimit("Claude transcript exceeds the collection limit"))
+                    .with_context(|| format!("more than {collection_limit} bytes remain after excluding cached requests and unused tool and progress text"))?;
+            }
+            if let Some(scanned) = scanned
+                && !visit(scanned)?
+            {
                 return Ok(length - remaining);
             }
         }
@@ -133,8 +148,28 @@ impl InputCoverage {
     }
 }
 
+// These fields enter the record digest but never the conversation. Discount only
+// decoded string bytes so JSON escapes and structure cannot inflate the discount.
+fn discarded_bytes(row: &Value) -> u64 {
+    fn string_bytes(value: &Value) -> u64 {
+        match value {
+            Value::String(text) => text.len() as u64,
+            Value::Array(items) => items.iter().map(string_bytes).sum(),
+            Value::Object(fields) => fields.values().map(string_bytes).sum(),
+            _ => 0,
+        }
+    }
+
+    match row["type"].as_str() {
+        Some("user") => string_bytes(&row["toolUseResult"]),
+        Some("progress") => string_bytes(&row["data"]),
+        _ => 0,
+    }
+}
+
 enum Scanned {
     Record(Value),
+    RequestBlob,
     /// The links of a record that exceeds the line limit.
     Link(Value),
 }
@@ -181,7 +216,8 @@ struct OversizedRecord {
 impl OversizedRecord {
     /// A record without content that keeps its children connected to its parent.
     fn into_link(self) -> Option<Value> {
-        if self.is_sidechain == Some(true) || self.team_name.is_some() {
+        if self.kind == REQUEST_BLOB || self.is_sidechain == Some(true) || self.team_name.is_some()
+        {
             return None;
         }
         let transcript = super::is_transcript_record(&json!({"type": self.kind}));
@@ -272,7 +308,8 @@ fn read_gap_links(
             }
             return Ok(false);
         };
-        if record.is_sidechain == Some(true) || record.team_name.is_some() {
+        let cached = record.kind == Some(REQUEST_BLOB);
+        if cached || record.is_sidechain == Some(true) || record.team_name.is_some() {
             continue;
         }
         let role = record
@@ -434,10 +471,20 @@ fn unchanged(file: &File, before: &std::fs::Metadata) -> Result<()> {
 pub(super) fn read(path: &Path, preview: bool) -> Result<(ClaudeTranscript, InputCoverage)> {
     let mut file = File::open(path)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() || (!preview && metadata.len() > MAX_COLLECTED_TRANSCRIPT_FILE_SIZE) {
-        bail!("provider file exceeds safe streaming limit");
+    if !metadata.is_file() {
+        bail!("Claude transcript is not a regular file");
     }
     let length = metadata.len();
+    if !preview && length > MAX_STREAMED_TRANSCRIPT_FILE_SIZE {
+        return Err(TranscriptReadLimit(
+            "Claude transcript exceeds the streaming limit",
+        ))
+        .with_context(|| {
+            format!(
+                "file size is {length} bytes, maximum is {MAX_STREAMED_TRANSCRIPT_FILE_SIZE} bytes"
+            )
+        });
+    }
     let mut transcript = ClaudeTranscript::default();
     if (!preview || length <= MAX_PREVIEW_TAIL_SIZE * 2)
         && let Some(half) = repeated_half(&mut file, length)?
@@ -509,17 +556,19 @@ fn visit(
 ) -> Result<InputCoverage> {
     file.rewind()?;
     let mut coverage = InputCoverage::default();
+    let limit = MAX_COLLECTED_TRANSCRIPT_FILE_SIZE;
     if preview && length > MAX_PREVIEW_TAIL_SIZE * 2 {
         coverage.sampled = true;
         let mut messages = 0;
-        let head_end = coverage.scan(&mut *file, MAX_PREVIEW_TAIL_SIZE, false, |scanned| {
-            // A window is smaller than the line limit, so it cannot hold an oversized record.
-            if let Scanned::Record(record) = scanned {
-                observe(Observation::Record(&record));
-                messages += usize::from(record["type"] != "progress");
-            }
-            Ok(messages < PREVIEW_RECORDS)
-        })?;
+        let head_end =
+            coverage.scan(&mut *file, MAX_PREVIEW_TAIL_SIZE, false, limit, |scanned| {
+                // A window is smaller than the line limit, so it cannot hold an oversized record.
+                if let Scanned::Record(record) = scanned {
+                    observe(Observation::Record(&record));
+                    messages += usize::from(record["type"] != "progress");
+                }
+                Ok(messages < PREVIEW_RECORDS)
+            })?;
 
         // Start one byte early so a record exactly on the window boundary survives.
         let start = length - MAX_PREVIEW_TAIL_SIZE - 1;
@@ -529,7 +578,7 @@ fn visit(
         let mut tail = VecDeque::new();
         let mut tail_messages = 0;
         let mut tail_trimmed = false;
-        coverage.scan(reader, length - start - skipped, true, |scanned| {
+        coverage.scan(reader, length - start - skipped, true, limit, |scanned| {
             let Scanned::Record(record) = scanned else {
                 return Ok(true);
             };
@@ -551,31 +600,77 @@ fn visit(
     } else {
         let mut records = 0;
         let mut progress_links = 0;
-        coverage.scan(file, length, true, |scanned| {
-            let record = match scanned {
-                Scanned::Record(record) => record,
+        coverage.scan(file, length, true, limit, |scanned| {
+            match &scanned {
+                Scanned::Record(record) if record["type"] == "progress" => {
+                    progress_links += physical_copies * usize::from(record["uuid"].is_string());
+                    if progress_links > MAX_PROGRESS_LINKS {
+                        bail!(TranscriptReadLimit(
+                            "Claude progress links exceed safe record limit"
+                        ));
+                    }
+                }
+                Scanned::Record(_) | Scanned::RequestBlob => {
+                    records += physical_copies;
+                    if records > MAX_PROVIDER_RECORDS {
+                        bail!(TranscriptReadLimit(
+                            "Claude transcript exceeds safe record limit"
+                        ));
+                    }
+                }
                 Scanned::Link(row) => {
                     observe(Observation::Link {
-                        row: &row,
+                        row,
                         definition: None,
                     });
-                    return Ok(true);
-                }
-            };
-            if record["type"] == "progress" {
-                progress_links += physical_copies * usize::from(record["uuid"].is_string());
-                if progress_links > MAX_PROGRESS_LINKS {
-                    bail!("Claude progress links exceed safe record limit");
-                }
-            } else {
-                records += physical_copies;
-                if records > MAX_PROVIDER_RECORDS {
-                    bail!("provider file exceeds safe record limit");
                 }
             }
-            observe(Observation::Record(&record));
+            if let Scanned::Record(record) = scanned {
+                observe(Observation::Record(&record));
+            }
             Ok(true)
         })?;
     }
     Ok(coverage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collection_limit_still_counts_the_tool_result_in_the_message() {
+        let output = "x".repeat(1024);
+        let result = json!({
+            "type": "user",
+            "message": {"content": [{"type": "tool_result", "content": output}]},
+            "toolUseResult": {"stdout": output}
+        });
+        let progress = json!({"type": "progress", "data": {"text": output}});
+        let copy = json!({"type": "api-request-blob", "message": result["message"]});
+        let records = format!("{progress}\n{result}\n");
+        let limit = (records.len() - 2 * output.len()) as u64;
+        let input = format!("{copy}\n{records}");
+        let read = |limit| {
+            let mut transcript = ClaudeTranscript::default();
+            InputCoverage::default().scan(
+                input.as_bytes(),
+                input.len() as u64,
+                true,
+                limit,
+                |row| {
+                    if let Scanned::Record(record) = row {
+                        transcript.observe(&record);
+                    }
+                    Ok(true)
+                },
+            )?;
+            Ok::<_, anyhow::Error>(transcript.events)
+        };
+        let events = read(limit).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventKind::ToolCompleted);
+        assert_eq!(events[0].payload["content"], output);
+        assert!(read(limit - 1).is_err_and(|error| error.is::<TranscriptReadLimit>()));
+    }
 }

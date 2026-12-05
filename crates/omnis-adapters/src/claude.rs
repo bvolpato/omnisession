@@ -42,6 +42,7 @@ const MAX_METADATA_BYTES: u64 = 2 * 1024 * 1024;
 const TITLE_HEAD_BYTES: usize = 16 * 1024;
 const TITLE_TAIL_BYTES: usize = 64 * 1024;
 const MAX_PROMPT_TITLE_CHARACTERS: usize = 200;
+const REQUEST_BLOB: &str = "api-request-blob";
 
 #[derive(Clone, Debug)]
 pub struct ClaudeAdapter {
@@ -370,7 +371,7 @@ struct TitleCandidates {
 
 impl TitleCandidates {
     fn observe(&mut self, record: &Value) {
-        if thread_ownership(record) != ThreadOwnership::Main {
+        if !is_main_record(record) {
             return;
         }
         let generated = match record.get("type").and_then(Value::as_str) {
@@ -1352,7 +1353,7 @@ impl ThreadCoverage {
 }
 
 fn is_main_record(record: &Value) -> bool {
-    thread_ownership(record) == ThreadOwnership::Main
+    record["type"] != REQUEST_BLOB && thread_ownership(record) == ThreadOwnership::Main
 }
 
 impl ClaudeMetadata {
@@ -2846,6 +2847,9 @@ impl ProviderAdapter for ClaudeAdapter {
                         return Ok(());
                     }
                 };
+                if record["type"] == REQUEST_BLOB {
+                    return Ok(());
+                }
                 has_records = true;
                 let ownership = coverage.observe(&record);
                 if ownership != ThreadOwnership::Sidechain

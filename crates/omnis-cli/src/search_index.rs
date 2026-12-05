@@ -5429,7 +5429,7 @@ mod tests {
         let sessions = temporary.path().join("codex/sessions/2026/01/01");
         fs::create_dir_all(&workspace).expect("workspace");
         fs::create_dir_all(&sessions).expect("codex sessions");
-        let count = MERGE_REPLACED_DOCUMENTS + 6;
+        let count = MERGE_REPLACED_DOCUMENTS;
         let write = |generation: u64, files: usize| {
             for index in 0..files {
                 let id = format!("019f0000-0000-7000-8000-{index:012}");
@@ -5481,20 +5481,20 @@ mod tests {
         write(1, count);
         assert_eq!(pass(&|| false).indexed, count);
         assert_eq!(store.unmerged_search_documents().unwrap(), 0);
-        let built = segments();
-        assert!(built > 1, "a first build does not merge");
+        assert!(segments() > 1, "a first build does not merge");
 
-        // The last documents after the merge stay, because they are too few.
+        // Check at the merge threshold because later writes can create new segments.
         write(2, count);
         assert_eq!(pass(&|| false).indexed, count);
-        let left = store.unmerged_search_documents().unwrap();
-        assert!(left < MERGE_REPLACED_DOCUMENTS, "{left}");
-        let merged = segments();
-        assert!(merged < built, "{merged} of {built}");
+        assert_eq!(store.unmerged_search_documents().unwrap(), 0);
+        assert_eq!(segments(), 1);
+
+        write(3, count - 1);
+        assert_eq!(pass(&|| false).indexed, count - 1);
+        assert_eq!(store.unmerged_search_documents().unwrap(), count - 1);
 
         // An interrupt during the merge stops the pass, and a later pass finishes the merge.
-        store.record_unmerged_search_documents(count).unwrap();
-        write(3, 1);
+        write(4, 1);
         let checks = Cell::new(0);
         let stopped = pass(&|| {
             checks.set(checks.get() + 1);
@@ -5502,11 +5502,10 @@ mod tests {
         });
         assert_eq!((stopped.stale, stopped.indexed), (1, 1));
         assert!(stopped.stopped);
-        assert_eq!(store.unmerged_search_documents().unwrap(), count + 1);
-        write(4, 1);
+        assert_eq!(store.unmerged_search_documents().unwrap(), count);
         assert!(!pass(&|| false).stopped);
-        assert!(store.unmerged_search_documents().unwrap() <= 1);
-        assert!(segments() < built);
+        assert_eq!(store.unmerged_search_documents().unwrap(), 0);
+        assert_eq!(segments(), 1);
     }
 
     /// Returns an empty session for any ID as `provider`, and records which threads read.

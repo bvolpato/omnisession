@@ -113,7 +113,8 @@ pub const fn search_document_version(provider: Provider) -> u32 {
     match provider {
         Provider::Antigravity => 15,
         Provider::AntigravityDesktop => 16,
-        Provider::AntigravityIde | Provider::Claude => 13,
+        Provider::Claude => 14,
+        Provider::AntigravityIde => 13,
         Provider::CursorIde | Provider::OhMyPi | Provider::Pi => 12,
         Provider::Codex => CODEX_SEARCH_DOCUMENT_VERSION,
         _ => SEARCH_DOCUMENT_VERSION,
