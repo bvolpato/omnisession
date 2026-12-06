@@ -1,6 +1,6 @@
 {
   "name": "omnisession-website",
-  "version": "0.10.7",
+  "version": "0.10.8",
   "private": true,
   "packageManager": "pnpm@11.1.0",
   "engines": {
